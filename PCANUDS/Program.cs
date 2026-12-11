@@ -128,8 +128,8 @@ namespace PCANUDS
             // 统计整个刷写流程耗时（含 hex 解析、会话建立、下载与校验）
             Stopwatch totalTimer = Stopwatch.StartNew();
 
-            // 刷写文件期间使用 CAN FD 64 字节帧
-            SetCanFdTxDlc(true);
+            // 刷写文件期间每帧固定 8 字节
+            SetCanFdTxDlc(8);
 
             byte[] image;
             try
@@ -166,7 +166,7 @@ namespace PCANUDS
             bool success = flasher.RunFlashDriver(image, HexFileParser.BaseAddress);
 
             totalTimer.Stop();
-            SetCanFdTxDlc(false);
+            SetCanFdTxDlc(0);
             Console.WriteLine(success ? "✅ 刷写成功。" : "❌ 刷写失败，请根据上方日志定位。");
             Console.WriteLine($"⏱️ 总耗时：{totalTimer.Elapsed.TotalSeconds:F2} 秒");
         }
@@ -217,8 +217,8 @@ namespace PCANUDS
             // 统计整个 flashapp 流程耗时（含驱动解析与所有文件）
             Stopwatch totalTimer = Stopwatch.StartNew();
 
-            // 刷写文件期间使用 CAN FD 64 字节帧
-            SetCanFdTxDlc(true);
+            // 刷写文件期间每帧固定 8 字节
+            SetCanFdTxDlc(8);
 
             for (int i = 1; i < args.Length; i++)
             {
@@ -266,7 +266,7 @@ namespace PCANUDS
             }
 
             totalTimer.Stop();
-            SetCanFdTxDlc(false);
+            SetCanFdTxDlc(0);
 
             // 全部文件刷写成功后的收尾：完成例程 → 保活 → ECU 复位（与成功抓包 C:\ok.trc 一致）
             if (failedIndex < 0 && successCount == total)
@@ -312,33 +312,54 @@ namespace PCANUDS
         }
 
         /// <summary>
-        /// 设置发送方向使用的 CAN FD DLC 上限。该参数为全局设置，配合关闭数据填充可使短请求仍按最小合法 DLC 发送。
+        /// 设置发送方向使用的 CAN FD DLC 上限。该参数为全局设置，作用期内所有发送帧都被填充到该 DLC 对应的长度。
         /// </summary>
-        /// <param name="useCanFd64Bytes">true 表示固定 DLC=15（64 字节）；false 表示恢复为 0（按数据长度自动选择）。</param>
+        /// <param name="dlc">DLC 值：8 表示每帧 8 字节；15 表示每帧 64 字节；0 表示恢复按数据长度自动选择。</param>
         /// <returns>参数设置成功返回 true。</returns>
         /// <remarks>
-        /// 该参数是全局的，无法只作用于 36 数据帧：刷写流程中的 3E 00、10 03、31 01 02 03 等短请求也会被填充到 64 字节。
-        /// 若 ECU 拒绝接受超长填充帧（表现为 31 01 02 03 等请求无响应），应改回 false。
+        /// 该参数是全局的，无法只作用于 36 数据帧：刷写流程中的 3E 00、10 03、31 01 02 03 等短请求也会被填充到指定 DLC。
+        /// 当前默认刷写使用 DLC=8（每帧 8 字节），传输耗时较 64 字节模式显著增加。
         /// </remarks>
-        private static bool SetCanFdTxDlc(bool useCanFd64Bytes)
+        private static bool SetCanFdTxDlc(byte dlc)
         {
-            uint dlc = useCanFd64Bytes ? 15u : 0u;
+            uint value = dlc;
             uds_status status = UDSApi.SetValue_2013(
                 CHANNEL,
                 uds_parameter.PUDS_PARAMETER_CAN_TX_DL,
-                ref dlc,
+                ref value,
                 4);
 
             if (!UDSApi.StatusIsOk_2013(status))
             {
-                Console.WriteLine($"⚠️ 设置 TX DLC={(useCanFd64Bytes ? 15 : 0)} 失败: 0x{(uint)status:X8}");
+                Console.WriteLine($"⚠️ 设置 TX DLC={dlc} 失败: 0x{(uint)status:X8}");
                 return false;
             }
 
-            Console.WriteLine(useCanFd64Bytes
-                ? "   CAN 发送 DLC 已设为 15（64 字节）"
-                : "   CAN 发送 DLC 已恢复为自动（0）");
+            Console.WriteLine(dlc == 0
+                ? "   CAN 发送 DLC 已恢复为自动（0）"
+                : $"   CAN 发送 DLC 已设为 {dlc}（{GetDlcByteLength(dlc)} 字节）");
             return true;
+        }
+
+        /// <summary>
+        /// 把 CAN / CAN FD 的 DLC 编码换算为字节长度，仅用于日志展示。
+        /// </summary>
+        /// <param name="dlc">DLC 编码值（0~15）。</param>
+        /// <returns>该 DLC 对应的帧字节长度。</returns>
+        private static int GetDlcByteLength(byte dlc)
+        {
+            // CAN FD 的 DLC 9~15 依次对应 12/16/20/24/32/48/64 字节，其余 DLC 等于字节数
+            switch (dlc)
+            {
+                case 9: return 12;
+                case 10: return 16;
+                case 11: return 20;
+                case 12: return 24;
+                case 13: return 32;
+                case 14: return 48;
+                case 15: return 64;
+                default: return dlc;
+            }
         }
 
         /// <summary>
